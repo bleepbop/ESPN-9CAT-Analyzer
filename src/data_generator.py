@@ -1,11 +1,8 @@
-from nba_api.stats.endpoints import LeagueDashPlayerStats
-from nba_api.stats.static import players
 from espn_api.basketball import League
 from pandas import DataFrame
 
 import json
 import pandas as pd
-import math
 
 
 CATEGORIES = ['PTS', 'FGM', 'FGA', 'FTM', 'FTA', 'REB', 'AST', 'STL', 'BLK',
@@ -13,223 +10,300 @@ CATEGORIES = ['PTS', 'FGM', 'FGA', 'FTM', 'FTA', 'REB', 'AST', 'STL', 'BLK',
 PERCENTAGE_CATEGORIES = ['FG', 'FT']
 NINE_CAT_CATEGORIES = ['PTS', 'REB', 'AST', 'STL', 'BLK', 'TO', 'FG%', 'FT%',
                        '3PTM']
+# ESPN matchup API uses different names for some categories
+ESPN_CAT_RENAME = {'3PM': '3PTM'}
 
 
 class LeagueStats:
     '''
-    Represents player/team stats for a given ESPN fantasy league during the
-    specified season.
+    Fetches and computes stats for a given ESPN fantasy basketball league.
+    Call compute_* methods to generate JSON output files for the Observable
+    Framework dashboard.
     '''
-    def __init__(self, league_id=None, league_year=None):
+    def __init__(self, league_id, league_year, espn_s2=None, swid=None):
         self.league_id = league_id
         self.league_year = league_year
         self.season = str(league_year - 1) + '-' + str(league_year)[-2:]
-        self.league = self.init_fantasy_league(self.league_id,
-                                               self.league_year)
-        self.teams = self.league.teams
+        self.league = self._init_fantasy_league(espn_s2, swid)
+        self._player_stats = None  # cached on first call to compute_9cat_rankings
 
-    def get_teams(self):
-        return self.teams
-
-    def truncate(self, number, digits) -> float:
+    def _init_fantasy_league(self, espn_s2=None, swid=None):
         '''
-        Truncates number to specified number of digits.
+        Fetches league from ESPN API and caches current rosters to
+        bubble_2_rosters.json.
         '''
-        stepper = 10.0 ** digits
-        return math.trunc(stepper * number) / stepper
-
-    def create_active_players_df(self):
-        '''
-        Returns dataframe containing official names of all currrent
-        active players.
-        '''
-        all_players = players.get_active_players()
-        df = pd.DataFrame(all_players)
-        df.rename(columns={'full_name': 'Player'}, inplace=True)
-        pid_df = df[['id', 'Player']]
-        return pid_df
+        league = League(self.league_id, self.league_year,
+                        espn_s2=espn_s2, swid=swid)
+        rosters = {
+            team.team_name: [player.name for player in team.roster]
+            for team in league.teams
+        }
+        with open('bubble_2_rosters.json', 'w') as f:
+            json.dump(rosters, f)
+        return league
 
     def compute_9cat_rankings(self):
         '''
-        Computes 9CAT rankings for current season.
+        Builds per-game 9CAT stats from ESPN player data already fetched during
+        league initialisation — no external API calls needed.
+        Computes z-scores and overall rank for each rostered player.
         '''
-        player_stats = LeagueDashPlayerStats(season=self.season).league_dash_player_stats.get_data_frame()  # noqa: E501
-        self.normalize_category_stats(player_stats)
-        self.compute_category_leaders(player_stats)
-        self.drop_columns(player_stats)
-        category_coverage_players = self.average_ranking(player_stats)
-        return player_stats, category_coverage_players
+        if self._player_stats is not None:
+            return self._player_stats
 
-    def normalize_category_stats(self, stats: DataFrame):
-        '''
-        Computes player stats on a per-game basis.
-        '''
-        for index, player in stats.iterrows():
-            games_played = player['GP']
-            for category in CATEGORIES:
-                if category not in ['FG_PCT', 'FT_PCT']:
-                    stats.at[index, category] = player[category] / games_played
+        stats_key = f'{self.league_year}_total'
+        rows = []
+        seen: set = set()
 
-    def compute_category_leaders(self, stats: DataFrame):
-        '''
-        Sorts categories values by ascending (or descending for TOs) to
-        determine leaders.
-        '''
-        for category in CATEGORIES:
-            sorted_ascending = True if category == 'TOV' else False
-            stats = stats.sort_values(by=category, ascending=sorted_ascending)
-            stats = stats.reset_index(drop=True)
-            ranking_key = category.upper() + '_RANK'
-            stats[ranking_key] = stats.index
+        for team in self.league.teams:
+            for player in team.roster:
+                stats_entry = player.stats.get(stats_key, {})
+                if player.name in seen or 'avg' not in stats_entry:
+                    continue
+                seen.add(player.name)
+                avg = stats_entry['avg']
+                rows.append({
+                    'PLAYER_NAME': player.name,
+                    'GP':      avg.get('GP',  0) or 0,
+                    'PTS':     avg.get('PTS', 0) or 0,
+                    'REB':     avg.get('REB', 0) or 0,
+                    'AST':     avg.get('AST', 0) or 0,
+                    'STL':     avg.get('STL', 0) or 0,
+                    'BLK':     avg.get('BLK', 0) or 0,
+                    'TOV':     avg.get('TO',  0) or 0,  # ESPN key is 'TO'
+                    'FGM':     avg.get('FGM', 0) or 0,
+                    'FGA':     avg.get('FGA', 0) or 0,
+                    'FTM':     avg.get('FTM', 0) or 0,
+                    'FTA':     avg.get('FTA', 0) or 0,
+                    'FG3M':    avg.get('3PM', 0) or 0,  # ESPN key is '3PM'
+                    'FG_PCT':  avg.get('FG%', 0) or 0,
+                    'FT_PCT':  avg.get('FT%', 0) or 0,
+                })
 
-    def drop_columns(self, stats: DataFrame):
+        player_stats = pd.DataFrame(rows)
+        self._compute_z_scores(player_stats)
+        self._player_stats = player_stats
+        return self._player_stats
+
+    def _compute_z_scores(self, stats: DataFrame, min_games: int = 10):
         '''
-        Removes unnecessary columns from stats DataFrame object.
+        Adds TOTAL_Z and 9CAT_RANK columns to stats in-place.
+        FG% and FT% are impact-adjusted by volume so high-volume shooters
+        are weighted appropriately. Only players with >= min_games are used
+        to compute the population mean/std.
         '''
-        all_columns = stats.columns
-        for column in all_columns:
-            if column in CATEGORIES or column[:-5] in CATEGORIES or column in ['PLAYER_ID', 'PLAYER_NAME']:  # noqa: E501
+        qualified = stats[stats['GP'] >= min_games]
+
+        league_fg_pct = qualified['FGM'].sum() / qualified['FGA'].sum()
+        league_ft_pct = qualified['FTM'].sum() / qualified['FTA'].sum()
+        stats['FG_IMPACT'] = stats['FGM'] - stats['FGA'] * league_fg_pct
+        stats['FT_IMPACT'] = stats['FTM'] - stats['FTA'] * league_ft_pct
+
+        # Re-slice so qualified includes the impact columns just added
+        qualified = stats[stats['GP'] >= min_games]
+
+        # (column, invert) — TOV inverted because lower is better
+        cat_configs = [
+            ('PTS', False), ('REB', False), ('AST', False),
+            ('STL', False), ('BLK', False), ('TOV', True),
+            ('FG_IMPACT', False), ('FT_IMPACT', False), ('FG3M', False),
+        ]
+
+        total_z = pd.Series(0.0, index=stats.index)
+        for col, invert in cat_configs:
+            col_mean = qualified[col].mean()
+            col_std = qualified[col].std()
+            if col_std == 0:
                 continue
-            del stats[column]
+            z = (stats[col] - col_mean) / col_std
+            if invert:
+                z = -z
+            total_z = total_z + z
 
-    def average_ranking(self, stats: DataFrame):
-        '''
-        Determine's a players average 9CAT ranking across all categories.
-        Additionally stores the categories that a player is "Elite" in (ranking
-        within the top 25).
-        '''
-        category_coverage_players = {}
-        for index, player in stats.iterrows():
-            sum = 0
-            elite_category_names = []
-            for category in CATEGORIES:
-                rank = player[category + '_RANK']
-                sum += rank
-                if rank < 25:
-                    elite_category_names.append(category)
-            stats.at[index, 'TOTAL_RANK'] = sum / len(CATEGORIES)
-            stats.at[index, 'NUM_ELITE_CATEGORIES'] = len(elite_category_names)
-            category_coverage_players[player['PLAYER_NAME']] = elite_category_names  # noqa: E501
-        return category_coverage_players
-
-    def init_fantasy_league(self, league_id=None, league_year=None):
-        '''
-        Initializes fantasy league with new League object. Stores pulled data
-        to json file for future use.
-        '''
-        if league_id is None or league_year is None:
-            return
-        league = League(league_id, league_year)
-        data_storage = {}
-
-        for team in league.teams:
-            player_names = [player.name for player in team.roster]
-            data_storage[team.team_name] = player_names
-
-        # For offline use
-        with open('bubble_2_rosters.json', 'w') as fp:
-            json.dump(data_storage, fp)
-        return league
+        stats['TOTAL_Z'] = total_z.round(3)
+        stats['9CAT_RANK'] = stats['TOTAL_Z'].rank(
+            ascending=False, method='min'
+        ).astype(int)
 
     def rate_teams(self):
         '''
-        Rates each team's weekly performance in all categories.
-        Assumes players play 3 games per week.
+        Aggregates player per-game stats to team level (assuming 3 games/week).
+        Returns a DataFrame with one row per team and columns for each 9CAT.
         '''
-        player_stats, category_coverage_players = self.compute_9cat_rankings()
-        f = open('bubble_2_rosters.json')
-        data = json.load(f)
-        f.close()
+        player_stats = self.compute_9cat_rankings()
+        with open('bubble_2_rosters.json') as f:
+            rosters = json.load(f)
+
         all_teams = []
-        for team in data:
+        for team_name, players in rosters.items():
             team_stats = {category: 0 for category in CATEGORIES}
-            team_stats['TEAM_NAME'] = team
-            for player in data[team]:
-                indiv_stats = player_stats.loc[player_stats['PLAYER_NAME'] == player]  # noqa: E501
+            team_stats['TEAM_NAME'] = team_name
+            for player in players:
+                row = player_stats.loc[player_stats['PLAYER_NAME'] == player]
                 for category in CATEGORIES:
-                    if len(indiv_stats[category].values) and indiv_stats[category].values[0]:  # noqa: E501
-                        team_stats[category] += (indiv_stats[category].values[0] * 3)  # noqa: E501, assume 3 game week
+                    if len(row[category].values) and row[category].values[0]:
+                        team_stats[category] += row[category].values[0] * 3
             for category in PERCENTAGE_CATEGORIES:
-                # this will be either 'FG_PCT' or 'FT_PCT'
-                pct_category_name = category + '_PCT'
-                category_makes = category + 'M'
-                category_attempts = category + 'A'
-                team_stats[pct_category_name] = self.truncate(team_stats[category_makes] / team_stats[category_attempts], 6)  # noqa: E501
+                makes = team_stats[category + 'M']
+                attempts = team_stats[category + 'A']
+                team_stats[category + '_PCT'] = round(makes / attempts, 6)
             all_teams.append(team_stats)
+
         combined_df = pd.DataFrame(all_teams)
-        combined_df.to_csv('computed_team_stats.csv',
-                           encoding='utf-8',
-                           index=True)
-        # Delete these now that team percentages have been calculated
+        combined_df.to_csv('computed_team_stats.csv', encoding='utf-8', index=True)
         for column in ['FGM', 'FGA', 'FTM', 'FTA']:
             del combined_df[column]
-        combined_df.rename(columns={'TOV': 'TO'}, inplace=True)
-        combined_df.rename(columns={'FG_PCT': 'FG%'}, inplace=True)
-        combined_df.rename(columns={'FT_PCT': 'FT%'}, inplace=True)
-        combined_df.rename(columns={'FG3M': '3PTM'}, inplace=True)
+        combined_df.rename(columns={
+            'TOV': 'TO', 'FG_PCT': 'FG%', 'FT_PCT': 'FT%', 'FG3M': '3PTM'
+        }, inplace=True)
         return combined_df
-
-    def convert_weekly_performance_data(self, weekly_data_dict: dict):
-        formatted_dict = {}
-        for cat in NINE_CAT_CATEGORIES:
-            formatted_dict[cat] = {team.team_name: [] for team in self.league.teams}  # noqa: E501
-            weeks_completed = self.league.teams[0].wins + self.league.teams[0].losses  # noqa: E501
-            formatted_dict[cat]["week"] = [num for num in range(1, weeks_completed)]  # noqa: E501
-        for id in weekly_data_dict:
-            team_performance_data = weekly_data_dict[id]
-            team_name = team_performance_data['team_name']
-            for cat in NINE_CAT_CATEGORIES:
-                formatted_dict[cat][team_name] = team_performance_data[cat]
-        return formatted_dict
 
     def compute_categories_won(self):
         '''
-        Computes categories each team has won for each week of the
-        current season.
+        Iterates weekly matchups and records which categories each team won.
+        Writes categories_won.json and total_categories_won.json.
         '''
         inner = {week: {} for week in range(1, 24)}
-        categories_won_by_week = {str(team.team_id): {"team_name": team.team_name, "cats": inner.copy()} for team in self.league.teams}  # noqa: E501
-        category_values_per_week = {str(team.team_id): {"team_name": team.team_name, "week": [week for week in range(0, 18)]} for team in self.league.teams}  # noqa: E501
+        cats_by_week = {
+            str(team.team_id): {'team_name': team.team_name, 'cats': inner.copy()}
+            for team in self.league.teams
+        }
+        values_by_week = {
+            str(team.team_id): {
+                'team_name': team.team_name,
+                'result': [],
+            }
+            for team in self.league.teams
+        }
+
         for week in range(1, 18):
             for matchup in self.league.scoreboard(week):
-                # Prevent Errors for matchups that haven't occurred yet
-                if matchup.home_team_cats and matchup.away_team_cats:
-                    categories_won_by_week[str(matchup.home_team.team_id)]["cats"][week] = [entry for entry in matchup.home_team_cats.keys() if matchup.home_team_cats[entry]['result'] == 'WIN']  # noqa: E501
-                    categories_won_by_week[str(matchup.away_team.team_id)]["cats"][week] = [entry for entry in matchup.away_team_cats.keys() if matchup.away_team_cats[entry]['result'] == 'WIN']  # noqa: E501
-                    for cat in matchup.home_team_cats:
-                        if cat not in category_values_per_week[str(matchup.away_team.team_id)]:  # noqa: E501
-                            category_values_per_week[str(matchup.away_team.team_id)][cat] = []  # noqa: E501
-                            category_values_per_week[str(matchup.home_team.team_id)][cat] = []  # noqa: E501
-                        category_values_per_week[str(matchup.away_team.team_id)][cat].append(matchup.away_team_cats[cat]['score'])  # noqa: E501
-                        category_values_per_week[str(matchup.home_team.team_id)][cat].append(matchup.home_team_cats[cat]['score'])  # noqa: E501
-        cleaned_output = {}
-        best_categories_by_team = []
-        for id in categories_won_by_week:
-            team_name = categories_won_by_week[id]["team_name"]
-            new_dict = {team_name: categories_won_by_week[id]["cats"]}
-            cleaned_output.update(new_dict)
-            inner = {category: 0 for category in NINE_CAT_CATEGORIES}
-            for week in new_dict[team_name]:
-                for category in new_dict[team_name][week]:
-                    inner[category] += 1
-            inner.update({'TEAM': team_name})
-            best_categories_by_team.append(inner)
-        with open('categories_won.json', 'w') as fp:
-            json.dump(cleaned_output, fp)
-        with open('total_categories_won.json', 'w') as fp:
-            json.dump(best_categories_by_team, fp)
-        return pd.DataFrame.from_dict(best_categories_by_team), self.convert_weekly_performance_data(category_values_per_week)  # noqa: E501
+                if not (matchup.home_team_cats and matchup.away_team_cats):
+                    continue
+                home_id = str(matchup.home_team.team_id)
+                away_id = str(matchup.away_team.team_id)
+                cats_by_week[home_id]['cats'][week] = [
+                    ESPN_CAT_RENAME.get(cat, cat)
+                    for cat, v in matchup.home_team_cats.items()
+                    if cat is not None and v['result'] == 'WIN'
+                ]
+                cats_by_week[away_id]['cats'][week] = [
+                    ESPN_CAT_RENAME.get(cat, cat)
+                    for cat, v in matchup.away_team_cats.items()
+                    if cat is not None and v['result'] == 'WIN'
+                ]
+                home_cat_wins = sum(
+                    1 for v in matchup.home_team_cats.values() if v.get('result') == 'WIN'
+                )
+                away_cat_wins = sum(
+                    1 for v in matchup.away_team_cats.values() if v.get('result') == 'WIN'
+                )
+                if home_cat_wins > away_cat_wins:
+                    home_result, away_result = 'W', 'L'
+                elif away_cat_wins > home_cat_wins:
+                    home_result, away_result = 'L', 'W'
+                else:
+                    home_result = away_result = 'T'
+                values_by_week[home_id]['result'].append(home_result)
+                values_by_week[away_id]['result'].append(away_result)
 
-    def create_h2h_teams_df(self, team_1_name, team_2_name):
-        stats = self.rate_teams()
-        # Correct Percentage values so that they show up in bargraph
-        stats['FG%'] = stats['FG%'].apply(lambda x: x * 100)
-        stats['FT%'] = stats['FT%'].apply(lambda x: x * 100)
-        team_1_arr = stats.loc[(stats['TEAM_NAME'] == team_1_name)].values
-        team_2_arr = stats.loc[(stats['TEAM_NAME'] == team_2_name)].values
-        h2h_teams_dict = {
-            'Category': NINE_CAT_CATEGORIES,
-            team_1_name: (team_1_arr.tolist())[0][:9],
-            team_2_name: (team_2_arr.tolist())[0][:9]
-        }
-        return pd.DataFrame(h2h_teams_dict)
+                for espn_cat in matchup.home_team_cats:
+                    if espn_cat is None:
+                        continue
+                    cat = ESPN_CAT_RENAME.get(espn_cat, espn_cat)
+                    if cat not in values_by_week[away_id]:
+                        values_by_week[away_id][cat] = []
+                        values_by_week[home_id][cat] = []
+                    values_by_week[away_id][cat].append(matchup.away_team_cats[espn_cat]['score'])  # noqa: E501
+                    values_by_week[home_id][cat].append(matchup.home_team_cats[espn_cat]['score'])  # noqa: E501
+
+        cleaned = {}
+        totals = []
+        for tid, data in cats_by_week.items():
+            team_name = data['team_name']
+            cleaned[team_name] = data['cats']
+            cat_counts = {cat: 0 for cat in NINE_CAT_CATEGORIES}
+            for week_cats in data['cats'].values():
+                for cat in week_cats:
+                    cat_counts[cat] += 1
+            cat_counts['TEAM'] = team_name
+            totals.append(cat_counts)
+
+        with open('categories_won.json', 'w') as f:
+            json.dump(cleaned, f)
+        with open('total_categories_won.json', 'w') as f:
+            json.dump(totals, f)
+
+        return pd.DataFrame.from_dict(totals), self._format_weekly_values(values_by_week)
+
+    def _format_weekly_values(self, weekly_data: dict):
+        weeks_played = (
+            self.league.teams[0].wins + self.league.teams[0].losses
+        )
+        rows = []
+        for data in weekly_data.values():
+            team_name = data['team_name']
+            results = data.get('result', [])
+            for i in range(weeks_played):
+                row: dict = {'team': team_name, 'week': i + 1}
+                for cat in NINE_CAT_CATEGORIES:
+                    cat_values = data.get(cat, [])
+                    row[cat] = cat_values[i] if i < len(cat_values) else None
+                row['result'] = results[i] if i < len(results) else None
+                rows.append(row)
+        return rows
+
+    def compute_draft_performance(self, predraft_csv_path='./src/predraft_rankings.csv'):
+        '''
+        For each drafted player, returns their draft pick position, pre-draft
+        rank (from predraft_rankings.csv), and current in-season 9CAT rank
+        and z-score. Writes draft_rosters.json.
+        '''
+        num_teams = len(self.league.teams)
+        draft_rosters = {}
+        for pick in self.league.draft:
+            team_name = pick.team.team_name
+            if team_name not in draft_rosters:
+                draft_rosters[team_name] = []
+            overall_pick = (pick.round_num - 1) * num_teams + pick.round_pick
+            draft_rosters[team_name].append({
+                'player': pick.playerName,
+                'pick': overall_pick,
+                'round': pick.round_num,
+            })
+
+        with open('draft_rosters.json', 'w') as f:
+            json.dump(draft_rosters, f)
+
+        player_stats = self.compute_9cat_rankings()
+        predraft_df = pd.read_csv(predraft_csv_path)
+
+        rows = []
+        for team_name, picks in draft_rosters.items():
+            for pick_info in sorted(picks, key=lambda x: x['pick']):
+                player_name = pick_info['player']
+                player_row = player_stats[player_stats['PLAYER_NAME'] == player_name]
+                if len(player_row):
+                    current_rank = int(player_row['9CAT_RANK'].values[0])
+                    total_z = round(float(player_row['TOTAL_Z'].values[0]), 2)
+                else:
+                    current_rank = None
+                    total_z = None
+
+                predraft_row = predraft_df[predraft_df['PLAYER'] == player_name]
+                predraft_rank = (
+                    round(float(predraft_row['AVG'].values[0]), 1)
+                    if len(predraft_row) else None
+                )
+
+                rows.append({
+                    'TEAM': team_name,
+                    'PLAYER': player_name,
+                    'ROUND': pick_info['round'],
+                    'PICK': pick_info['pick'],
+                    'PREDRAFT_RANK': predraft_rank,
+                    'CURRENT_RANK': current_rank,
+                    'TOTAL_Z': total_z,
+                })
+
+        return pd.DataFrame(rows)
