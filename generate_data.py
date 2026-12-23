@@ -9,7 +9,6 @@ Usage:
 For private ESPN leagues, also set ESPN_S2 and ESPN_SWID environment variables.
 '''
 import argparse
-import json
 import os
 import sys
 

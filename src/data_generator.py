@@ -1,7 +1,6 @@
 from espn_api.basketball import League
 from pandas import DataFrame
 
-import json
 import pandas as pd
 
 
@@ -28,19 +27,9 @@ class LeagueStats:
         self._player_stats = None  # cached on first call to compute_9cat_rankings
 
     def _init_fantasy_league(self, espn_s2=None, swid=None):
-        '''
-        Fetches league from ESPN API and caches current rosters to
-        bubble_2_rosters.json.
-        '''
-        league = League(self.league_id, self.league_year,
-                        espn_s2=espn_s2, swid=swid)
-        rosters = {
-            team.team_name: [player.name for player in team.roster]
-            for team in league.teams
-        }
-        with open('bubble_2_rosters.json', 'w') as f:
-            json.dump(rosters, f)
-        return league
+        '''Fetches league from ESPN API.'''
+        return League(self.league_id, self.league_year,
+                      espn_s2=espn_s2, swid=swid)
 
     def compute_9cat_rankings(self):
         '''
@@ -131,26 +120,23 @@ class LeagueStats:
         Returns a DataFrame with one row per team and columns for each 9CAT.
         '''
         player_stats = self.compute_9cat_rankings()
-        with open('bubble_2_rosters.json') as f:
-            rosters = json.load(f)
 
         all_teams = []
-        for team_name, players in rosters.items():
-            team_stats = {category: 0 for category in CATEGORIES}
-            team_stats['TEAM_NAME'] = team_name
-            for player in players:
-                row = player_stats.loc[player_stats['PLAYER_NAME'] == player]
+        for team in self.league.teams:
+            team_stats: dict = {category: 0 for category in CATEGORIES}
+            team_stats['TEAM_NAME'] = team.team_name
+            for player in team.roster:
+                row = player_stats.loc[player_stats['PLAYER_NAME'] == player.name]
                 for category in CATEGORIES:
                     if len(row[category].values) and row[category].values[0]:
                         team_stats[category] += row[category].values[0] * 3
             for category in PERCENTAGE_CATEGORIES:
                 makes = team_stats[category + 'M']
                 attempts = team_stats[category + 'A']
-                team_stats[category + '_PCT'] = round(makes / attempts, 6)
+                team_stats[category + '_PCT'] = round(makes / attempts, 6) if attempts else 0
             all_teams.append(team_stats)
 
         combined_df = pd.DataFrame(all_teams)
-        combined_df.to_csv('computed_team_stats.csv', encoding='utf-8', index=True)
         for column in ['FGM', 'FGA', 'FTM', 'FTA']:
             del combined_df[column]
         combined_df.rename(columns={
@@ -229,11 +215,6 @@ class LeagueStats:
             cat_counts['TEAM'] = team_name
             totals.append(cat_counts)
 
-        with open('categories_won.json', 'w') as f:
-            json.dump(cleaned, f)
-        with open('total_categories_won.json', 'w') as f:
-            json.dump(totals, f)
-
         return pd.DataFrame.from_dict(totals), self._format_weekly_values(values_by_week)
 
     def _format_weekly_values(self, weekly_data: dict):
@@ -271,9 +252,6 @@ class LeagueStats:
                 'pick': overall_pick,
                 'round': pick.round_num,
             })
-
-        with open('draft_rosters.json', 'w') as f:
-            json.dump(draft_rosters, f)
 
         player_stats = self.compute_9cat_rankings()
         predraft_df = pd.read_csv(predraft_csv_path)
