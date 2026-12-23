@@ -129,10 +129,10 @@ dmypy.json
 .pyre/
 
 # Generated files from local data pipeline runs
-bubble_2_rosters.json
-categories_won.json
-total_categories_won.json
-computed_team_stats.csv
+**/bubble_2_rosters.json
+**/categories_won.json
+**/total_categories_won.json
+**/computed_team_stats.csv
 output.json
 output.txt
 stats.csv
